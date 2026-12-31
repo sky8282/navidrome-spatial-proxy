@@ -4,11 +4,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "发布版本号 Tag（如 v0.0.2）"
+        description: "发布版本号 Tag（如 v0.0.1）"
         required: true
         type: string
-      publish_docker:
-        description: "是否发布容器镜像 (GHCR)"
+      publish_ghcr:
+        description: "是否发布容器镜像到 GHCR (ghcr.io)"
+        required: false
+        type: boolean
+        default: true
+      publish_dockerhub:
+        description: "是否发布容器镜像到 Docker Hub"
         required: false
         type: boolean
         default: true
@@ -32,10 +37,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-
       - name: Resolve version tag
         id: meta
         shell: bash
@@ -56,7 +57,13 @@ jobs:
           fi
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
 
+      - uses: actions/setup-go@v5
+        if: inputs.publish_release == true
+        with:
+          go-version-file: go.mod
+
       - name: Verify and build binaries
+        if: inputs.publish_release == true
         shell: bash
         env:
           TAG: ${{ steps.meta.outputs.tag }}
@@ -121,6 +128,7 @@ jobs:
           (cd dist && sha256sum * > checksums.txt)
 
       - uses: actions/upload-artifact@v4
+        if: inputs.publish_release == true
         with:
           name: release-dist
           path: dist/
@@ -144,7 +152,7 @@ jobs:
 
   docker:
     needs: build
-    if: inputs.publish_docker == true
+    if: inputs.publish_ghcr == true || inputs.publish_dockerhub == true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -153,19 +161,31 @@ jobs:
 
       - uses: docker/setup-buildx-action@v3
 
-      - uses: docker/login-action@v3
+      - name: Login to GHCR
+        if: inputs.publish_ghcr == true
+        uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Login to Docker Hub
+        if: inputs.publish_dockerhub == true
+        uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME || 'sky8282' }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
       - name: Docker metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: |
+            name=ghcr.io/${{ github.repository }},enable=${{ inputs.publish_ghcr }}
+            name=${{ vars.DOCKERHUB_USERNAME || 'sky8282' }}/navidrome-spatial-proxy,enable=${{ inputs.publish_dockerhub }}
           tags: |
             type=raw,value=${{ needs.build.outputs.tag }}
+            type=semver,pattern={{version}},value=${{ needs.build.outputs.tag }}
             type=raw,value=latest
 
       - uses: docker/build-push-action@v6
