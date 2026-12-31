@@ -1,0 +1,64 @@
+# 代理服务监听地址（客户端连接到此端口）
+listen_addr: ":4534"
+
+# 上游官方 Navidrome 服务地址
+upstream_url: "http://127.0.0.1:4533"
+
+# 可选：本地音乐库根目录路径；留空时自动通过内网 HTTP 从上游 Navidrome 拉流，无需挂载音乐目录
+music_dir: ""
+
+# 缓存根目录（存放探测缓存 probe_cache.json 与空间音频分片缓存 spatial/）
+cache_dir: "./cache"
+
+# 空间音频分片缓存磁盘容量上限（超出后按 LRU 自动清理）
+cache_max_size: "2GB"
+
+# 定制版 mpv-openJOC 可执行文件路径（在 PATH 中可直接写 mpv，否则填绝对路径）
+mpv_path: "mpv"
+
+# ffmpeg 可执行文件路径（用于将 mpv 渲染的双耳 PCM 编码为 AAC / fMP4 及 MV 混流）
+ffmpeg_path: "ffmpeg"
+
+# 可选：ffprobe 可执行文件路径；留空时自动根据 ffmpeg_path 推导
+ffprobe_path: ""
+
+# 空间音频默认输出模式（binaural 双耳渲染 / speakers 扬声器立体声下混）
+spatial_output: "binaural"
+
+# 空间音频默认解码渲染引擎（openjoc / auto / legacy）
+spatial_engine: "openjoc"
+
+# 空间音频渲染模式（如 mid / near / far）
+spatial_mode: "mid"
+
+# 可选：自定义 HRTF 模型路径（支持 .jochrtf / .sofa；留空使用内置 HRTF）
+spatial_hrtf: ""
+
+# AC-4 对白增强级别（0 表示关闭，正整数为增强档位）
+spatial_dialogue_enhancement: 0
+
+# mpv 空间音频附加启动参数（英文逗号分隔；程序会根据 AC-3 JOC / AC-4 自动过滤对应前缀参数）
+spatial_mpv_args: "--ad-joc-output=binaural,--ad-joc-engine=openjoc,--ad-joc-layout=5.1,--ad-joc-head-track=fixed,--ad-joc-gain-db=6,--ad-joc-rotate-dps=-30,--ad-ac4-output=binaural,--ad-ac4-engine=openjoc,--ad-ac4-head-track=fixed,--ad-ac4-gain-db=6,--ad-ac4-rotate-dps=-30"
+
+# 空间音频转码输出 AAC 码率（单位 kbps，范围 64~512）
+spatial_bitrate: 256
+
+# 全局最大并发转码任务数（0 表示不限制）
+max_concurrent: 2
+
+# 单用户最大并发转码任务数（0 表示不限制）
+max_concurrent_per_user: 2
+
+# 无活跃读取连接后，后台 mpv 生产者的空闲保留宽限时间（用于短时 Range 重连复用进程）
+idle_cancel_grace: "2s"
+
+# 是否启用 .m4a 封装视频探测，并在接口元数据与流响应头中还原为 video/mp4（所有视频一律直接透传 raw，不做空间音轨渲染与磁盘缓存）
+enable_video: true
+
+# 原生支持空间音频直出的客户端关键词列表（匹配 Subsonic c 参数或 User-Agent，命中则直出 raw）
+native_clients:
+  - feishin
+  - mpv
+
+# 日志级别（debug / info / warn / error）
+log_level: "info"

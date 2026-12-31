@@ -1,0 +1,24 @@
+services:
+  navidrome:
+    image: deluan/navidrome:latest
+    container_name: navidrome
+    restart: unless-stopped
+    environment:
+      ND_SCANSCHEDULE: 1h
+      ND_LOGLEVEL: info
+    volumes:
+      - ./navidrome-data:/data
+      - /volume1/music:/music:ro
+
+  navidrome-spatial-proxy:
+    image: ghcr.io/sky8282/navidrome-spatial-proxy:latest
+    container_name: navidrome-spatial-proxy
+    restart: unless-stopped
+    depends_on:
+      - navidrome
+    ports:
+      - "4534:4534"
+    environment:
+      NSP_UPSTREAM_URL: http://navidrome:4533
+    volumes:
+      - ./proxy-data:/data
