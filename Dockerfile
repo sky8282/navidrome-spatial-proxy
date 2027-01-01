@@ -16,7 +16,8 @@ COPY go.mod ./
 COPY *.go ./
 COPY config.yaml ./
 
-RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w" -o /out/navidrome-spatial-proxy .
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
+    go build -trimpath -ldflags="-s -w" -o /out/navidrome-spatial-proxy .
 
 RUN set -eux; \
     mkdir -p /out/hrtf; \
@@ -33,7 +34,7 @@ RUN set -eux; \
     fi; \
     TMPDIR="$(mktemp -d)"; \
     mkdir -p "${TMPDIR}/ext"; \
-    curl -fsSL -o "${TMPDIR}/${MPV_ASSET}" "${ASSET_URL}"; \
+    curl -fL --retry 3 --retry-delay 2 -o "${TMPDIR}/${MPV_ASSET}" "${ASSET_URL}"; \
     tar -xzf "${TMPDIR}/${MPV_ASSET}" -C "${TMPDIR}/ext"; \
     MPV_BIN="$(find "${TMPDIR}/ext" -type f -name 'mpv' | head -n 1 || true)"; \
     if [ -z "${MPV_BIN}" ]; then \
