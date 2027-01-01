@@ -241,17 +241,33 @@ jobs:
           username: ${{ vars.DOCKERHUB_USERNAME || 'sky8282' }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: |
-            name=ghcr.io/${{ github.repository }},enable=${{ inputs.publish_ghcr }}
-            name=${{ vars.DOCKERHUB_USERNAME || 'sky8282' }}/navidrome-spatial-proxy,enable=${{ inputs.publish_dockerhub }}
-          tags: |
-            type=raw,value=${{ needs.resolve.outputs.tag }}
-            type=semver,pattern={{version}},value=${{ needs.resolve.outputs.tag }}
-            type=raw,value=latest
+      - name: Prepare Docker tags
+        id: docker_tags
+        shell: bash
+        env:
+          PUBLISH_GHCR: ${{ inputs.publish_ghcr }}
+          PUBLISH_DOCKERHUB: ${{ inputs.publish_dockerhub }}
+          REPO: ${{ github.repository }}
+          DOCKERHUB_USER: ${{ vars.DOCKERHUB_USERNAME || 'sky8282' }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          {
+            if [ "${PUBLISH_GHCR}" = "true" ]; then
+              echo "ghcr.io/${REPO}:${TAG}"
+              echo "ghcr.io/${REPO}:latest"
+            fi
+            if [ "${PUBLISH_DOCKERHUB}" = "true" ]; then
+              echo "${DOCKERHUB_USER}/navidrome-spatial-proxy:${TAG}"
+              echo "${DOCKERHUB_USER}/navidrome-spatial-proxy:latest"
+            fi
+          } > tags.txt
+          cat tags.txt
+          {
+            echo "tags<<EOF"
+            cat tags.txt
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Build and push Docker images
         uses: docker/build-push-action@v6
@@ -266,5 +282,4 @@ jobs:
           build-args: |
             MPV_REPO=sky8282/mpv-openJOC
             MPV_VERSION=${{ needs.resolve.outputs.mpv_version }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          tags: ${{ steps.docker_tags.outputs.tags }}
