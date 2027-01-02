@@ -209,7 +209,7 @@ docker restart navidrome-spatial-proxy
 Check the health endpoint (confirm `"mpvAvailable": true`, `"mpvOpenJOC": true`, and that `"upstreamUrl"` matches your config), then point your clients to **`http://<YOUR-HOST>:4534`**:
 
 ```bash
-curl [http://127.0.0.1:4534/spatial/health](http://127.0.0.1:4534/spatial/health)
+curl http://127.0.0.1:4534/spatial/health
 docker logs --tail 30 navidrome-spatial-proxy
 ```
 
