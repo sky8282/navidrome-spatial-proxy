@@ -38,7 +38,7 @@ spatial_hrtf: ""
 spatial_dialogue_enhancement: 0
 
 # mpv 空间音频附加启动参数（英文逗号分隔；程序会根据 AC-3 JOC / AC-4 自动过滤对应前缀参数）
-spatial_mpv_args: "--ad-joc-output=binaural,--ad-joc-engine=openjoc,--ad-joc-layout=5.1,--ad-joc-head-track=fixed,--ad-joc-gain-db=6,--ad-joc-rotate-dps=-30,--ad-ac4-output=binaural,--ad-ac4-engine=openjoc,--ad-ac4-head-track=fixed,--ad-ac4-gain-db=6,--ad-ac4-rotate-dps=-30"
+spatial_mpv_args: "--ad-joc-output=binaural,--ad-joc-engine=openjoc,--ad-joc-head-track=fixed,--ad-joc-gain-db=6,--ad-joc-rotate-dps=-30,--ad-ac4-output=binaural,--ad-ac4-engine=openjoc,--ad-ac4-head-track=fixed,--ad-ac4-gain-db=6,--ad-ac4-rotate-dps=-30"
 
 # 空间音频转码输出 AAC 码率（单位 kbps，范围 64~512）
 spatial_bitrate: 256
@@ -50,7 +50,7 @@ max_concurrent: 2
 max_concurrent_per_user: 2
 
 # 无活跃读取连接后，后台 mpv 生产者的空闲保留宽限时间（用于短时 Range 重连复用进程）
-idle_cancel_grace: "2s"
+idle_cancel_grace: "15s"
 
 # 是否启用 .m4a 封装视频探测，并在接口元数据与流响应头中还原为 video/mp4（所有视频一律直接透传 raw，不做空间音轨渲染与磁盘缓存）
 enable_video: true

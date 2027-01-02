@@ -15,10 +15,10 @@ A zero-intrusion **Sidecar Reverse Proxy** for **official upstream Navidrome**, 
 | :--- | :--- | :--- |
 | **Zero-Intrusion Official Upgrades** | Maintaining a forked Navidrome requires ongoing upstream rebases; official `.ndp` (WASM) plugins cannot intercept media streams or spawn host binaries | Standalone sidecar proxy transparently forwarding 99% of traffic to official `deluan/navidrome` (including unbuffered `/api/events` SSE), letting you upgrade Navidrome simply by pulling the latest official image |
 | **Dual-Path Spatial Audio Routing** | Official WebUI routes spatial tracks to stock FFmpeg/Opus (stripping JOC objects from AC-3 and failing completely on AC-4); mobile clients requesting `format=raw` cannot decode spatial codecs, while global transcoding degrades normal lossless FLAC/ALAC | Native spatial clients (Feishin / mpv) receive untouched `raw` bitstreams; non-native clients (WebUI / mobile) transparently receive `mpv-openJOC` 2ch/48kHz binaural fMP4 (`audio/mp4`) only for AC-3 JOC / AC-4 while regular lossless tracks remain untouched |
-| **Fixed-Stride `sidx` fMP4 + In-Place Sparse Segment Cache** | Live transcoded streams lack true seeking, forcing restarts from `00:00` and discarding progress on disconnects | Fixed `2048B` header + `sidx` + `1.30x`-headroom fixed-stride segments (`49152` samples / `1.024s`, with `1–7B` `mdat` zero-padding alignment and `aac` peak bitrate cap); seeking into uncached regions launches `mpv --hr-seek=yes` with `0.256s` pre-roll discard and rewrites `moof` `mfhd`/`tfdt`; cached segments serve in microseconds, gap-fillers stop immediately upon hitting a cached segment, and completed tracks switch to zero-CPU `http.ServeContent` |
+| **Fixed-Stride `sidx` fMP4 + In-Place Sparse Segment Cache** | Live transcoded streams lack true seeking, forcing restarts from `00:00` and discarding progress on disconnects | Fixed `2048B` header + `sidx` + `1.40x`-headroom fixed-stride segments (`49152` samples / `1.024s`, zero-extra-alloc alignment padding and `aac` peak bitrate cap); cache keys incorporate path, local `mtime`/size, source audio params, and a runtime render fingerprint (HRTF SHA-256 hash, AAC encoder, `mpv` version, and extra args); `HEAD` probes never allocate files or cancel other tracks; seeking into uncached regions launches `mpv --hr-seek=yes` with `0.256s` pre-roll discard and rewrites `moof` `mfhd`/`tfdt`; cached segments serve in microseconds, gap-fillers halt upon hitting cached boundaries, completed tracks `f.Sync()` before sealing to zero-CPU `http.ServeContent`, and eviction purges partial caches before complete LRU entries |
 | **`.m4a` Video Detection, Metadata Restore & Zero-Copy Direct Play** | Renaming MV `.mp4` files to `.m4a` lets official Navidrome scan them, but APIs report `isVideo: false` / `audio/mp4`, causing audio-only playback | Pure-Go MP4 `moov`/`stsd` probing (with `ffprobe` fallback) persisted to disk; rewrites Subsonic JSON/XML and Native API responses to `video/mp4` / `isVideo: true` / `mediaType: video`, stripping conditional headers and emitting `no-cache` during async warm-up to prevent stale `304` responses; all videos (including AC-3 JOC / AC-4 tracks) pass through `raw` with zero copy (`Content-Type: video/mp4`), never rendering audio or caching huge video files to disk |
-| **Zero-Mount Upstream Fetching & Metadata Cache** | Mirroring multi-library Docker volume mounts between containers is error-prone; multi-Range playback repeats upstream lookups | Forwards client auth to upstream Navidrome's `getSong` and pulls `raw` streams via internal HTTP Range by default, backed by a credential-isolated `45s` in-memory `getSong` TTL cache; optional read-only `music_dir` mount supported for direct local I/O |
-| **Process Control, Startup Self-Check & Log Sanitization** | Skipping/closing players can leak transcode jobs; stock `mpv` misconfigurations are hard to spot; SSE stalls restarts; debug logs can leak tokens | Automatic `mpv`/`ffmpeg` termination on track skip, idle timeout, and shutdown (with `WaitDelay` and `--network-timeout=15`); startup verification of genuine `mpv-openJOC` options and stale cache cleanup; automatic masking of `t`/`s`/`p`/`apiKey` in debug logs; fast graceful shutdown canceling SSE and active producers on `SIGTERM` |
+| **Zero-Mount Upstream Fetching & Metadata Cache** | Mirroring multi-library Docker volume mounts between containers is error-prone; multi-Range playback repeats upstream lookups | Forwards client auth to upstream Navidrome's `getSong` and pulls `raw` streams via internal HTTP Range by default, backed by a credential-isolated `45s` in-memory `getSong` TTL cache with `singleflight` deduplication and normalized Subsonic/Native timestamps; optional `music_dir` mount verifies file readability and falls back to HTTP automatically |
+| **Process Control, Observability & Log Sanitization** | Skipping/closing players can leak transcode jobs or trigger transient `503`s; stock `mpv` misconfigurations and render bottlenecks are hard to spot; SSE stalls restarts; logs can leak tokens | Automatic `mpv`/`ffmpeg` termination on track skip, idle timeout (default `15s`), and shutdown with cancel-reason tracking; `1.5s` short slot-acquire backoff (`503` + `Retry-After: 2` when saturated) eliminates track-skip races; staged latency logs (`getSong`/`probe`/first PCM/total) and expanded `/spatial/health` telemetry; startup `mpv-openJOC` check, HRTF hashing, stale cache cleanup, credential masking, and fast `SIGTERM` shutdown |
 
 ---
 
@@ -102,7 +102,7 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    REQ["Non-Native Spatial Audio Request<br/>/rest/stream or /rest/getTranscodeStream"] --> KEY["Build Isolated Cache Key<br/>ID + UpdatedAt + Size + BitRate + Output/Engine/Mode/HRTF + MPVArgsHash"]
+    REQ["Non-Native Spatial Audio Request<br/>/rest/stream or /rest/getTranscodeStream"] --> KEY["Build Isolated Cache Key<br/>ID + Path + UpdatedAt/Mtime + Size + Source Audio + Runtime Fingerprint (HRTF Hash / Encoder / mpv Ver / Args)"]
     KEY --> FULL{"All segments complete on disk?"}
     FULL -- "Yes, sealed" --> DIRECT["OpenCompleteFile<br/>Direct http.ServeContent (zero CPU)"]
 
@@ -124,7 +124,7 @@ flowchart TD
     HEAD --> WRITE["WriteAt sparse .m4a + persist .meta bitmap"]
     SEEK --> WRITE
     WRITE --> STOP{"Next segment already cached?"}
-    STOP -- "Yes, hit cached boundary" --> HALT["Stop producer immediately (zero duplicate work)<br/>Auto-seal when complete · 2s idle grace · LRU eviction"]
+    STOP -- "Yes, hit cached boundary" --> HALT["Stop producer immediately (zero duplicate work)<br/>Sync & auto-seal when complete · 15s idle grace · Partial-first LRU eviction"]
     STOP -- "No" --> WRITE
 ```
 
@@ -146,9 +146,9 @@ flowchart TD
 
 Every background transcode process is tied to context cancellation with a `3s` `WaitDelay` and `--network-timeout=15` guard to prevent hung or zombie processes:
 
-* **Closing the player / disconnecting on pause**: Once active HTTP readers drop to zero, an `idle_cancel_grace` timer (default `2s`, preventing unnecessary restarts across consecutive iOS/WebUI Range requests) runs; if no new reader arrives, both `mpv` and `ffmpeg` are killed immediately and `.meta` bitmap progress is flushed to disk.
-* **Skipping to another uncached spatial track**: `CancelOthers` immediately kills any idle producer from the previous track (0s wait) and evicts the oldest active producer for that user if `max_concurrent_per_user` is reached.
-* **Skipping to standard audio, video, or a fully cached spatial track**: The previous spatial producer is automatically reaped within `idle_cancel_grace` (`2s`) after the player closes the old stream.
+* **Closing the player / disconnecting on pause**: Once active HTTP readers drop to zero, an `idle_cancel_grace` timer (default `15s`, preventing unnecessary cold restarts during iOS/WebUI segmented Range buffering pauses) runs; if no new reader arrives, both `mpv` and `ffmpeg` are killed immediately, the cancel reason is recorded, and `.meta` bitmap progress is flushed to disk.
+* **Skipping to another uncached spatial track**: `HEAD` probes return layout size directly without disrupting other tracks; on actual playback, `CancelOthers` immediately kills any idle producer from the previous track (0s wait) and evicts the oldest active producer for that user if `max_concurrent_per_user` is reached, while the incoming job waits up to `1.5s` for a slot before returning `503` with `Retry-After: 2`.
+* **Skipping to standard audio, video, or a fully cached spatial track**: The previous spatial producer is automatically reaped within `idle_cancel_grace` (`15s`) after the player closes the old stream.
 * **Live fallback mode (Windows host or explicit `timeOffset` requests)**: The pipeline is bound directly to the HTTP request context and terminates immediately on disconnect.
 * **Container restart / `SIGTERM`**: Cancels the root server context concurrently with HTTP shutdown, immediately closing `/api/events` SSE streams, active responses, and `mpv` producers while flushing `probe_cache.json` and `.meta` bitmaps for sub-second restarts.
 
@@ -161,7 +161,7 @@ On Linux / Docker / macOS, spatial audio uses fixed-stride `sidx` fMP4 sparse se
   * For larger jumps, the old producer is killed immediately and a new `mpv --hr-seek=yes --start=<target - 0.256s>` session starts; `skipBytesWriter` discards the `0.256s` pre-roll PCM to avoid decode clicks, and `PatchFMP4Moof` rewrites `mfhd` sequence numbers and `tfdt` decode timestamps.
 * **Previously rendered segments stay cached (rewind / replay / restart)**: Each finished segment is written in place via `WriteAt` into the sparse `.m4a` file with `.meta` bitmap persistence. Rewinding into played sections—or replaying after a restart—reads contiguous cached segments directly from disk in microseconds without spawning `mpv`.
 * **Stop immediately on cached boundaries**: If you play `02:00–03:00` first and later seek back to `01:00`, the gap-filling producer halts as soon as it reaches the already-cached `02:00` segment—zero duplicate rendering.
-* **Auto-seal & startup self-cleaning**: Once all segments in the bitmap are filled (even out of order), the track seals automatically and switches to zero-CPU `http.ServeContent`. On startup, leftover `.meta.tmp` / orphan `.meta` files are cleaned up and `cache_max_size` LRU eviction runs immediately.
+* **Auto-seal, durability & tiered eviction**: Once all segments in the bitmap are filled (even out of order), the `.m4a` file is synced (`f.Sync()`) before saving `.meta` and sealing to zero-CPU `http.ServeContent`. On startup, leftover `.meta.tmp` / orphan `.meta` files are cleaned up and `cache_max_size` eviction runs immediately, purging incomplete partial entries before complete LRU entries.
 
 ---
 
@@ -321,20 +321,20 @@ Precedence order (lowest to highest): **Built-in Defaults < `config.yaml` < `NSP
 | `upstream_url` | `NSP_UPSTREAM_URL` | `-upstream` | `http://127.0.0.1:4533` | Official upstream Navidrome URL |
 | `music_dir` | `NSP_MUSIC_DIR` | `-music-dir` | `""` | Optional local music root for direct file reads; empty uses internal HTTP Range |
 | `cache_dir` | `NSP_CACHE_DIR` | `-cache-dir` | `./cache` | Root cache directory (relative paths resolve against `config.yaml`'s directory; stores `probe_cache.json` and `spatial/`) |
-| `cache_max_size` | `NSP_CACHE_MAX_SIZE` | `-cache-size` | `2GB` | Max disk budget for spatial audio segment cache (LRU eviction) |
+| `cache_max_size` | `NSP_CACHE_MAX_SIZE` | `-cache-size` | `2GB` | Max disk budget for spatial audio segment cache (partial-first, then LRU eviction) |
 | `mpv_path` | `NSP_MPV_PATH` | `-mpv` | `mpv` | Path to `mpv-openJOC` binary (falls back to system `PATH` if configured path is missing) |
 | `ffmpeg_path` | `NSP_FFMPEG_PATH` | `-ffmpeg` | `ffmpeg` | Path to `ffmpeg` binary (auto-selects `aac_at` > `libfdk_aac` > `aac`; falls back to `PATH` if missing) |
 | `ffprobe_path` | `NSP_FFPROBE_PATH` | `-ffprobe` | `""` | Path to `ffprobe`; derived from `ffmpeg_path` or system `PATH` when empty/missing |
 | `spatial_output` | `NSP_SPATIAL_OUTPUT` | `-spatial-output` | `binaural` | Spatial output mode (`binaural` / `speakers`) |
 | `spatial_engine` | `NSP_SPATIAL_ENGINE` | `-spatial-engine` | `openjoc` | Spatial rendering engine (`openjoc` / `auto` / `legacy`) |
 | `spatial_mode` | `NSP_SPATIAL_MODE` | `-spatial-mode` | `mid` | Spatial render mode (`mid` / `near` / `far`) |
-| `spatial_hrtf` | `NSP_SPATIAL_HRTF` | `-spatial-hrtf` | `""` | Optional custom `.jochrtf` / `.sofa` file path (auto-resolves relative to `config.yaml` dir, `hrtf/`, and `mpv` dir) |
+| `spatial_hrtf` | `NSP_SPATIAL_HRTF` | `-spatial-hrtf` | `""` | Optional custom `.jochrtf` / `.sofa` file path (auto-resolves relative to `config.yaml` dir, `hrtf/`, and `mpv` dir; SHA-256 content hash is included in the cache key) |
 | `spatial_dialogue_enhancement` | `NSP_SPATIAL_DIALOGUE_ENHANCEMENT` | `-spatial-dialogue` | `0` | AC-4 dialogue enhancement level (`0` disables) |
-| `spatial_mpv_args` | `NSP_SPATIAL_MPV_ARGS` | `-spatial-mpv-args` | See `config.yaml` | Comma-separated extra `mpv` flags; auto-filters `--ad-joc-*` vs `--ad-ac4-*` by codec and hashes into cache key |
+| `spatial_mpv_args` | `NSP_SPATIAL_MPV_ARGS` | `-spatial-mpv-args` | See `config.yaml` | Comma-separated extra `mpv` flags; auto-filters `--ad-joc-*` vs `--ad-ac4-*` by codec and hashes with encoder/`mpv` version/source codec into the runtime render fingerprint |
 | `spatial_bitrate` | `NSP_SPATIAL_BITRATE` | `-spatial-bitrate` | `256` | Target spatial AAC bitrate in kbps (`64`–`512`) |
-| `max_concurrent` | `NSP_MAX_CONCURRENT` | `-max-concurrent` | `2` | Global max concurrent transcodes (`0` = unlimited) |
+| `max_concurrent` | `NSP_MAX_CONCURRENT` | `-max-concurrent` | `2` | Global max concurrent transcodes (`0` = unlimited; waits up to `1.5s` when saturated before returning `503` + `Retry-After: 2`) |
 | `max_concurrent_per_user` | `NSP_MAX_CONCURRENT_PER_USER` | `-max-concurrent-per-user` | `2` | Per-user max concurrent transcodes (`0` = unlimited) |
-| `idle_cancel_grace` | `NSP_IDLE_CANCEL_GRACE` | `-idle-grace` | `2s` | Idle retention window before cancelling an active `mpv` producer |
+| `idle_cancel_grace` | `NSP_IDLE_CANCEL_GRACE` | `-idle-grace` | `15s` | Idle retention window before cancelling an active `mpv` producer |
 | `enable_video` | `NSP_ENABLE_VIDEO` | `-enable-video` | `true` | Enable `.m4a` video probing, metadata rewrite, and `video/mp4` header override (all videos always pass through `raw` with no audio rendering or disk cache) |
 | `native_clients` | `NSP_NATIVE_CLIENTS` | `-native-clients` | `feishin,mpv` | Comma-separated native spatial audio client keywords (`c` param or `User-Agent`) for `raw` passthrough |
 | `log_level` | `NSP_LOG_LEVEL` | `-log-level` | `info` | Log verbosity (`debug` / `info` / `warn` / `error`) |
@@ -355,15 +355,43 @@ Query `GET /spatial/health` for live status and cache metrics:
   "mpvVersion": "mpv v0.40.0",
   "mpvPath": "/usr/local/bin/mpv",
   "ffmpegPath": "/usr/bin/ffmpeg",
+  "aacEncoder": "aac",
+  "hrtfHash": "9f8e7d6c5b4a3210",
   "spatialOutput": "binaural",
   "spatialEngine": "openjoc",
   "spatialMode": "mid",
   "spatialBitRate": 256,
-  "profileKey": "fmp4m4a.256.binaural.openjoc.mid.0.builtin.args.1a2b3c4d5e6f",
+  "profileKey": "fmp4m4a.256.binaural.openjoc.mid.0.builtin.fp.1a2b3c4d5e6f7a8b",
   "enableVideo": true,
   "probeCacheCount": 128,
   "activeTranscodes": 1,
-  "spatialCache": { "files": 12, "bytes": 94371840, "active": 1 }
+  "runtime": {
+    "numCpu": 4,
+    "goroutines": 18,
+    "heapAllocBytes": 6291456,
+    "sysBytes": 25165824
+  },
+  "spatialCache": {
+    "files": 12,
+    "bytes": 94371840,
+    "active": 1,
+    "hits": 42,
+    "misses": 8,
+    "hitRate": 0.84,
+    "avgTtfbMs": 145,
+    "lastCancelReason": "idle_timeout",
+    "producers": [
+      {
+        "key": "a1b2c3d4e5f60718",
+        "user": "admin",
+        "curSeg": 32,
+        "doneCount": 32,
+        "segCount": 210,
+        "readers": 1,
+        "runningSec": 9
+      }
+    ]
+  }
 }
 ```
 
@@ -374,16 +402,16 @@ Query `GET /spatial/health` for live status and cache metrics:
 | File | Responsibility |
 | :--- | :--- |
 | `main.go` | Entry point, structured logging setup, module wiring, `BaseContext` binding, and fast graceful shutdown |
-| `config.go` | Zero-dependency YAML parser, layered config loading (`config.yaml` / env / flags), and spatial cache key derivation |
-| `upstream.go` | Upstream Navidrome auth forwarding (Basic vs. Bearer JWT distinction), credential-isolated `45s` `getSong` TTL cache, internal `raw` URL builder, and HTTP Range reader |
+| `config.go` | Zero-dependency YAML parser, layered config loading (`config.yaml` / env / flags), and runtime spatial render fingerprint derivation |
+| `upstream.go` | Upstream Navidrome auth forwarding (Basic vs. Bearer JWT distinction), credential-isolated `45s` `getSong` TTL cache with `singleflight` deduplication, normalized timestamps, local readability verification, internal `raw` URL builder, and HTTP Range reader |
 | `probe_mp4.go` | Pure-Go bounds-safe MP4 Box (`moov`/`mvhd`/`hdlr`/`stsd`) parser with `ffprobe` fallback |
 | `probe_cache.go` | In-memory + atomic JSON probe cache, in-flight deduplication, and background async warm-up |
-| `fmp4.go` | `1.30x` fixed-stride `sidx` fMP4 layout math, `moov` duration patching, `moof` (`mfhd`/`tfdt`) timeline rewriting, `free` box & `1–7B` `mdat` strict alignment padding |
-| `mpv.go` | Startup `mpv-openJOC` capability/version probe, `mpv` + `ffmpeg` spatial pipeline, `--hr-seek=yes` + `0.256s` pre-roll discard, default `aac` peak bitrate cap, debug log credential masking, and anti-hang/stall watchdog |
-| `spatial_cache.go` | Sparse `.m4a` + `.meta` bitmap in-place segment cache, startup orphan cleanup & immediate LRU check, stop-on-cached-segment scheduling, idle grace cancellation, and shutdown flush/termination |
+| `fmp4.go` | `1.40x` fixed-stride `sidx` fMP4 layout math, `moov` duration patching, `moof` (`mfhd`/`tfdt`) timeline rewriting, and zero-extra-alloc `free`/`mdat` alignment padding |
+| `mpv.go` | Startup `mpv-openJOC` capability/version probe and HRTF SHA-256 hashing, short-wait concurrency limiter, pooled 32KB-buffer `mpv` + `ffmpeg` spatial pipeline, `--hr-seek=yes` + `0.256s` pre-roll discard, staged timing telemetry, and credential masking |
+| `spatial_cache.go` | Sparse `.m4a` + `.meta` bitmap in-place segment cache, `f.Sync()` seal durability, partial-first LRU eviction, stop-on-cached-segment scheduling, cancel-reason tracking, hit-rate/TTFB/producer metrics, and shutdown flush/termination |
 | `rewrite.go` | Subsonic JSON/XML & Native API video metadata rewriting, anti-`304` warm-up cache control, and `/rest/getTranscodeDecision` hijacking |
-| `stream.go` | `/rest/stream` and `/rest/getTranscodeStream` media routing, zero-copy `raw` video passthrough, spatial audio segmented `206` Range serving, and live fallback delivery |
-| `server.go` | Transparent reverse proxy (SSE `/api/events` unbuffered flush, conditional header stripping on metadata routes), shared shutdown context, and `/spatial/health` endpoint |
+| `stream.go` | `/rest/stream` and `/rest/getTranscodeStream` routing, zero-overhead `HEAD` fast path, enriched file + runtime cache key construction, zero-copy `raw` video passthrough, spatial `206` Range serving (`Retry-After` + staged metrics), and live fallback delivery |
+| `server.go` | Transparent reverse proxy (SSE `/api/events` unbuffered flush, conditional header stripping on metadata routes), shared shutdown context, and enhanced `/spatial/health` observability endpoint |
 | `config.yaml` | Default configuration template (embedded via `go:embed` and auto-written on first startup) |
 | `Dockerfile` / `docker-compose.yml` | Multi-stage multi-arch Docker build (auto-bundles `mpv-openJOC` and unified `/data` volume) and Compose template |
 

@@ -42,7 +42,9 @@ func (s *Server) maybeHandleStream(w http.ResponseWriter, r *http.Request, isTra
 	}
 
 	auth := ExtractAuth(r)
+	tGetSong := time.Now()
 	meta, err := s.upstream.GetSong(r.Context(), mediaID, auth)
+	getSongDur := time.Since(tGetSong)
 	if err != nil || meta == nil {
 		return false
 	}
@@ -50,7 +52,9 @@ func (s *Server) maybeHandleStream(w http.ResponseWriter, r *http.Request, isTra
 		return false
 	}
 
+	tProbe := time.Now()
 	res, err := s.probeCache.Probe(r.Context(), meta, auth)
+	probeDur := time.Since(tProbe)
 	if err != nil || res == nil {
 		return false
 	}
@@ -80,8 +84,15 @@ func (s *Server) maybeHandleStream(w http.ResponseWriter, r *http.Request, isTra
 			s.serveRawMedia(w, r, meta, auth, "", false)
 			return true
 		}
-		input := s.resolveMediaInput(meta, auth)
-		s.serveSpatialAudio(w, r, meta, res, auth, input, duration, bitRate, offsetSec)
+		input, localInfo, isLocal := s.resolveMediaInput(meta, auth)
+		reqInfo := spatialReqInfo{
+			user:       auth.UserKey(),
+			client:     auth.Client,
+			isLocal:    isLocal,
+			getSongDur: getSongDur,
+			probeDur:   probeDur,
+		}
+		s.serveSpatialAudio(w, r, meta, res, auth, input, localInfo, duration, bitRate, offsetSec, reqInfo)
 		return true
 	}
 
@@ -121,11 +132,39 @@ func parseOffsetSec(raw string) float64 {
 	return v
 }
 
-func (s *Server) resolveMediaInput(meta *SongMeta, auth Auth) string {
-	if localPath, ok := s.upstream.ResolveLocalPath(meta.Path); ok {
-		return localPath
+type spatialReqInfo struct {
+	user       string
+	client     string
+	isLocal    bool
+	getSongDur time.Duration
+	probeDur   time.Duration
+}
+
+func (s *Server) resolveMediaInput(meta *SongMeta, auth Auth) (string, os.FileInfo, bool) {
+	if localPath, info, ok := s.upstream.ResolveLocalFileInfo(meta.Path); ok {
+		return localPath, info, true
 	}
-	return s.upstream.RawStreamURL(meta.ID, auth)
+	return s.upstream.RawStreamURL(meta.ID, auth), nil, false
+}
+
+func (s *Server) buildSpatialCacheKey(ctx context.Context, meta *SongMeta, res *Result, localInfo os.FileInfo, bitRate int, duration float64) string {
+	profileKey := s.pipeline.ProfileKey(ctx, bitRate, res.AudioCodec)
+	size := meta.Size
+	modSig := meta.UpdatedAt
+	if localInfo != nil {
+		size = localInfo.Size()
+		modSig = fmt.Sprintf("%s@%d", meta.UpdatedAt, localInfo.ModTime().Unix())
+	}
+	sr := res.SampleRate
+	if sr <= 0 {
+		sr = meta.SampleRate
+	}
+	ch := res.Channels
+	if ch <= 0 {
+		ch = meta.Channels
+	}
+	return fmt.Sprintf("%s|%s|%s|%d|%s|%d|%d|%d|%s",
+		meta.ID, meta.Path, modSig, size, res.AudioCodec, sr, ch, int64(duration*1000), profileKey)
 }
 
 func (s *Server) serveRawMedia(w http.ResponseWriter, r *http.Request, meta *SongMeta, auth Auth, contentTypeOverride string, forceMP4Ext bool) {
@@ -201,7 +240,7 @@ func (s *Server) serveRawMedia(w http.ResponseWriter, r *http.Request, meta *Son
 	_, _ = io.Copy(w, resp.Body)
 }
 
-func (s *Server) serveSpatialAudio(w http.ResponseWriter, r *http.Request, meta *SongMeta, res *Result, auth Auth, input string, duration float64, bitRate int, offsetSec float64) {
+func (s *Server) serveSpatialAudio(w http.ResponseWriter, r *http.Request, meta *SongMeta, res *Result, auth Auth, input string, localInfo os.FileInfo, duration float64, bitRate int, offsetSec float64, reqInfo spatialReqInfo) {
 	opts := SpatialOptions{
 		Input:       input,
 		SourceCodec: res.AudioCodec,
@@ -212,7 +251,17 @@ func (s *Server) serveSpatialAudio(w http.ResponseWriter, r *http.Request, meta 
 
 	if offsetSec == 0 && runtime.GOOS != "windows" {
 		if layout, ok := CalcFMP4Layout(duration, bitRate); ok {
-			cacheKey := fmt.Sprintf("%s|%s|%d|%s", meta.ID, meta.UpdatedAt, meta.Size, s.cfg.SpatialProfileKey(bitRate))
+			if r.Method == http.MethodHead {
+				w.Header().Set("Content-Type", "audio/mp4")
+				w.Header().Set("Accept-Ranges", "bytes")
+				w.Header().Set("Content-Length", strconv.FormatInt(layout.Total, 10))
+				w.Header().Set("X-Accel-Buffering", "no")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+
+			startedAt := time.Now()
+			cacheKey := s.buildSpatialCacheKey(r.Context(), meta, res, localInfo, bitRate, duration)
 			entry, err := s.spatialCache.GetOrCreate(cacheKey, layout)
 			if err == nil {
 				if f, ok := entry.OpenCompleteFile(); ok {
@@ -221,14 +270,26 @@ func (s *Server) serveSpatialAudio(w http.ResponseWriter, r *http.Request, meta 
 					if info, sErr := f.Stat(); sErr == nil && modTime.IsZero() {
 						modTime = info.ModTime()
 					}
+					ttfb := time.Since(startedAt)
+					s.spatialCache.RecordRequest(true, ttfb)
+					slog.Info("spatial complete cache hit",
+						"id", meta.ID,
+						"user", reqInfo.user,
+						"client", reqInfo.client,
+						"range", r.Header.Get("Range"),
+						"local", reqInfo.isLocal,
+						"getSongMs", reqInfo.getSongDur.Milliseconds(),
+						"probeMs", reqInfo.probeDur.Milliseconds(),
+						"ttfbMs", ttfb.Milliseconds(),
+					)
 					w.Header().Set("Content-Type", "audio/mp4")
 					w.Header().Set("Accept-Ranges", "bytes")
 					http.ServeContent(w, r, meta.ID+".m4a", modTime, f)
 					return
 				}
 
-				s.spatialCache.CancelOthers(auth.UserKey(), cacheKey)
-				s.serveSpatialSegmented(w, r, meta, entry, auth.UserKey(), opts)
+				s.spatialCache.CancelOthers(reqInfo.user, cacheKey)
+				s.serveSpatialSegmented(w, r, meta, entry, reqInfo, opts)
 				return
 			}
 			slog.Warn("falling back from spatial segment cache", "id", meta.ID, "err", err)
@@ -238,17 +299,8 @@ func (s *Server) serveSpatialAudio(w http.ResponseWriter, r *http.Request, meta 
 	s.serveSpatialLiveFallback(w, r, meta, auth, opts)
 }
 
-func (s *Server) serveSpatialSegmented(w http.ResponseWriter, r *http.Request, meta *SongMeta, entry *Entry, user string, opts SpatialOptions) {
+func (s *Server) serveSpatialSegmented(w http.ResponseWriter, r *http.Request, meta *SongMeta, entry *Entry, reqInfo spatialReqInfo, opts SpatialOptions) {
 	total := entry.Total()
-
-	if r.Method == http.MethodHead {
-		w.Header().Set("Content-Type", "audio/mp4")
-		w.Header().Set("Accept-Ranges", "bytes")
-		w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
-		w.Header().Set("X-Accel-Buffering", "no")
-		w.WriteHeader(http.StatusOK)
-		return
-	}
 
 	rangeHdr := strings.TrimSpace(r.Header.Get("Range"))
 	if rangeHdr != "" {
@@ -259,15 +311,15 @@ func (s *Server) serveSpatialSegmented(w http.ResponseWriter, r *http.Request, m
 			return
 		}
 		if hasRange {
-			s.serveSpatialSegRange(w, r, meta, entry, user, opts, start, end)
+			s.serveSpatialSegRange(w, r, meta, entry, reqInfo, opts, start, end)
 			return
 		}
 	}
 
-	s.serveSpatialSegFull(w, r, meta, entry, user, opts)
+	s.serveSpatialSegFull(w, r, meta, entry, reqInfo, opts)
 }
 
-func (s *Server) serveSpatialSegRange(w http.ResponseWriter, r *http.Request, meta *SongMeta, entry *Entry, user string, opts SpatialOptions, start, end int64) {
+func (s *Server) serveSpatialSegRange(w http.ResponseWriter, r *http.Request, meta *SongMeta, entry *Entry, reqInfo spatialReqInfo, opts SpatialOptions, start, end int64) {
 	total := entry.Total()
 	length := end - start + 1
 
@@ -282,15 +334,17 @@ func (s *Server) serveSpatialSegRange(w http.ResponseWriter, r *http.Request, me
 		return
 	}
 
+	hit := entry.HasRange(start, end)
 	startedAt := time.Now()
 	reqSeq := entry.AcquireReader()
 	defer entry.ReleaseReader()
 
 	buf := make([]byte, 32*1024)
-	nr, rErr := entry.ReadAt(r.Context(), reqSeq, user, opts, start, end, buf)
+	nr, rErr := entry.ReadAt(r.Context(), reqSeq, reqInfo.user, opts, start, end, buf)
 	if nr == 0 {
 		if rErr != nil && rErr != io.EOF {
 			if errors.Is(rErr, ErrTooManyTranscodes) {
+				w.Header().Set("Retry-After", "2")
 				http.Error(w, rErr.Error(), http.StatusServiceUnavailable)
 				return
 			}
@@ -301,6 +355,9 @@ func (s *Server) serveSpatialSegRange(w http.ResponseWriter, r *http.Request, me
 			return
 		}
 	}
+
+	ttfb := time.Since(startedAt)
+	s.spatialCache.RecordRequest(hit, ttfb)
 
 	w.Header().Set("Content-Type", "audio/mp4")
 	w.Header().Set("Accept-Ranges", "bytes")
@@ -313,12 +370,18 @@ func (s *Server) serveSpatialSegRange(w http.ResponseWriter, r *http.Request, me
 	var sent int64
 	pos := start
 
-	slog.Debug("spatial segment range started",
+	slog.Info("spatial segment range started",
 		"id", meta.ID,
+		"user", reqInfo.user,
+		"client", reqInfo.client,
 		"start", start,
 		"end", end,
 		"total", total,
-		"ttfb", time.Since(startedAt),
+		"hit", hit,
+		"local", reqInfo.isLocal,
+		"getSongMs", reqInfo.getSongDur.Milliseconds(),
+		"probeMs", reqInfo.probeDur.Milliseconds(),
+		"ttfbMs", ttfb.Milliseconds(),
 	)
 
 	if nr > 0 {
@@ -334,7 +397,7 @@ func (s *Server) serveSpatialSegRange(w http.ResponseWriter, r *http.Request, me
 
 	eof := rErr == io.EOF
 	for sent < length && !eof {
-		n, err := entry.ReadAt(r.Context(), reqSeq, user, opts, pos, end, buf)
+		n, err := entry.ReadAt(r.Context(), reqSeq, reqInfo.user, opts, pos, end, buf)
 		if n > 0 {
 			toWrite := min(int64(n), length-sent)
 			nw, wErr := w.Write(buf[:toWrite])
@@ -363,19 +426,21 @@ func (s *Server) serveSpatialSegRange(w http.ResponseWriter, r *http.Request, me
 	}
 }
 
-func (s *Server) serveSpatialSegFull(w http.ResponseWriter, r *http.Request, meta *SongMeta, entry *Entry, user string, opts SpatialOptions) {
+func (s *Server) serveSpatialSegFull(w http.ResponseWriter, r *http.Request, meta *SongMeta, entry *Entry, reqInfo spatialReqInfo, opts SpatialOptions) {
 	total := entry.Total()
 	end := total - 1
 
+	hit := entry.HasRange(0, end)
 	startedAt := time.Now()
 	reqSeq := entry.AcquireReader()
 	defer entry.ReleaseReader()
 
 	buf := make([]byte, 32*1024)
-	nr, rErr := entry.ReadAt(r.Context(), reqSeq, user, opts, 0, end, buf)
+	nr, rErr := entry.ReadAt(r.Context(), reqSeq, reqInfo.user, opts, 0, end, buf)
 	if nr == 0 {
 		if rErr != nil && rErr != io.EOF {
 			if errors.Is(rErr, ErrTooManyTranscodes) {
+				w.Header().Set("Retry-After", "2")
 				http.Error(w, rErr.Error(), http.StatusServiceUnavailable)
 				return
 			}
@@ -387,6 +452,9 @@ func (s *Server) serveSpatialSegFull(w http.ResponseWriter, r *http.Request, met
 		}
 	}
 
+	ttfb := time.Since(startedAt)
+	s.spatialCache.RecordRequest(hit, ttfb)
+
 	w.Header().Set("Content-Type", "audio/mp4")
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
@@ -397,10 +465,16 @@ func (s *Server) serveSpatialSegFull(w http.ResponseWriter, r *http.Request, met
 	var sent int64
 	var pos int64
 
-	slog.Debug("spatial segment full stream started",
+	slog.Info("spatial segment full stream started",
 		"id", meta.ID,
+		"user", reqInfo.user,
+		"client", reqInfo.client,
 		"total", total,
-		"ttfb", time.Since(startedAt),
+		"hit", hit,
+		"local", reqInfo.isLocal,
+		"getSongMs", reqInfo.getSongDur.Milliseconds(),
+		"probeMs", reqInfo.probeDur.Milliseconds(),
+		"ttfbMs", ttfb.Milliseconds(),
 	)
 
 	if nr > 0 {
@@ -416,7 +490,7 @@ func (s *Server) serveSpatialSegFull(w http.ResponseWriter, r *http.Request, met
 
 	eof := rErr == io.EOF
 	for sent < total && !eof {
-		n, err := entry.ReadAt(r.Context(), reqSeq, user, opts, pos, end, buf)
+		n, err := entry.ReadAt(r.Context(), reqSeq, reqInfo.user, opts, pos, end, buf)
 		if n > 0 {
 			toWrite := min(int64(n), total-sent)
 			nw, wErr := w.Write(buf[:toWrite])
@@ -459,9 +533,13 @@ func (s *Server) serveSpatialLiveFallback(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	release, err := s.pipeline.Limiter().Acquire(auth.UserKey())
+	release, err := s.pipeline.Limiter().AcquireWait(r.Context(), auth.UserKey(), spatialAcquireWait)
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return
+		}
 		if errors.Is(err, ErrTooManyTranscodes) {
+			w.Header().Set("Retry-After", "2")
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}

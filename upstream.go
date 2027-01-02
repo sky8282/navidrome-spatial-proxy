@@ -165,12 +165,19 @@ type songMetaCacheEntry struct {
 	expiresAt time.Time
 }
 
+type songMetaCall struct {
+	done chan struct{}
+	meta *SongMeta
+	err  error
+}
+
 type Client struct {
 	baseURL    string
 	musicDir   string
 	httpClient *http.Client
 	metaMu     sync.RWMutex
 	metaCache  map[string]songMetaCacheEntry
+	inflight   map[string]*songMetaCall
 }
 
 func NewClient(baseURL, musicDir string) *Client {
@@ -187,6 +194,7 @@ func NewClient(baseURL, musicDir string) *Client {
 			Timeout:   30 * time.Second,
 		},
 		metaCache: make(map[string]songMetaCacheEntry),
+		inflight:  make(map[string]*songMetaCall),
 	}
 }
 
@@ -201,29 +209,47 @@ func (c *Client) RawStreamURL(id string, auth Auth) string {
 	return c.baseURL + "/rest/stream?" + q.Encode()
 }
 
-func (c *Client) ResolveLocalPath(relPath string) (string, bool) {
+func openReadableLocalFile(p string) (os.FileInfo, bool) {
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, false
+	}
+	info, err := f.Stat()
+	_ = f.Close()
+	if err != nil || info.IsDir() {
+		return nil, false
+	}
+	return info, true
+}
+
+func (c *Client) ResolveLocalFileInfo(relPath string) (string, os.FileInfo, bool) {
 	if c.musicDir == "" || strings.TrimSpace(relPath) == "" {
-		return "", false
+		return "", nil, false
 	}
 	if filepath.IsAbs(relPath) {
-		if st, err := os.Stat(relPath); err == nil && !st.IsDir() {
-			return relPath, true
+		if info, ok := openReadableLocalFile(relPath); ok {
+			return relPath, info, true
 		}
-		return "", false
+		return "", nil, false
 	}
 	base, err := filepath.Abs(c.musicDir)
 	if err != nil {
-		return "", false
+		return "", nil, false
 	}
 	full := filepath.Clean(filepath.Join(base, filepath.FromSlash(relPath)))
 	rel, err := filepath.Rel(base, full)
 	if err != nil || strings.HasPrefix(rel, "..") {
-		return "", false
+		return "", nil, false
 	}
-	if st, err := os.Stat(full); err == nil && !st.IsDir() {
-		return full, true
+	if info, ok := openReadableLocalFile(full); ok {
+		return full, info, true
 	}
-	return "", false
+	return "", nil, false
+}
+
+func (c *Client) ResolveLocalPath(relPath string) (string, bool) {
+	p, _, ok := c.ResolveLocalFileInfo(relPath)
+	return p, ok
 }
 
 type subsonicGetSongEnvelope struct {
@@ -248,6 +274,7 @@ type subsonicGetSongEnvelope struct {
 			Size         int64   `json:"size"`
 			IsVideo      bool    `json:"isVideo"`
 			Created      string  `json:"created"`
+			UpdatedAt    string  `json:"updatedAt"`
 		} `json:"song"`
 	} `json:"subsonic-response"`
 }
@@ -283,40 +310,73 @@ func (c *Client) GetSong(ctx context.Context, id string, auth Auth) (*SongMeta, 
 	}
 	c.metaMu.RUnlock()
 
+	c.metaMu.Lock()
+	if entry, ok := c.metaCache[cacheKey]; ok && entry.meta != nil && now.Before(entry.expiresAt) {
+		cp := *entry.meta
+		c.metaMu.Unlock()
+		return &cp, nil
+	}
+	if call, ok := c.inflight[cacheKey]; ok {
+		c.metaMu.Unlock()
+		select {
+		case <-call.done:
+			if call.err != nil || call.meta == nil {
+				return nil, call.err
+			}
+			cp := *call.meta
+			return &cp, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &songMetaCall{done: make(chan struct{})}
+	c.inflight[cacheKey] = call
+	c.metaMu.Unlock()
+
+	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+
 	var (
 		meta *SongMeta
 		err  error
 	)
 	if auth.HasSubsonic() {
-		meta, err = c.getSongSubsonic(ctx, id, auth)
+		meta, err = c.getSongSubsonic(fetchCtx, id, auth)
 	} else if auth.HasNative() {
-		meta, err = c.getSongNative(ctx, id, auth)
+		meta, err = c.getSongNative(fetchCtx, id, auth)
 	} else {
-		meta, err = c.getSongSubsonic(ctx, id, auth)
-	}
-	if err != nil || meta == nil {
-		return meta, err
+		meta, err = c.getSongSubsonic(fetchCtx, id, auth)
 	}
 
-	cp := *meta
 	c.metaMu.Lock()
-	if len(c.metaCache) >= songMetaCacheMax {
-		for k, v := range c.metaCache {
-			if !now.Before(v.expiresAt) {
-				delete(c.metaCache, k)
+	call.meta = meta
+	call.err = err
+	close(call.done)
+	delete(c.inflight, cacheKey)
+	if err == nil && meta != nil {
+		cp := *meta
+		doneNow := time.Now()
+		if len(c.metaCache) >= songMetaCacheMax {
+			for k, v := range c.metaCache {
+				if !doneNow.Before(v.expiresAt) {
+					delete(c.metaCache, k)
+				}
+			}
+			if len(c.metaCache) >= songMetaCacheMax {
+				clear(c.metaCache)
 			}
 		}
-		if len(c.metaCache) >= songMetaCacheMax {
-			clear(c.metaCache)
+		c.metaCache[cacheKey] = songMetaCacheEntry{
+			meta:      &cp,
+			expiresAt: doneNow.Add(songMetaCacheTTL),
 		}
-	}
-	c.metaCache[cacheKey] = songMetaCacheEntry{
-		meta:      &cp,
-		expiresAt: now.Add(songMetaCacheTTL),
 	}
 	c.metaMu.Unlock()
 
-	res := cp
+	if err != nil || meta == nil {
+		return nil, err
+	}
+	res := *meta
 	return &res, nil
 }
 
@@ -361,24 +421,27 @@ func (c *Client) getSongSubsonic(ctx context.Context, id string, auth Auth) (*So
 	}
 
 	s := env.Response.Song
-	meta := &SongMeta{
-		ID:          s.ID,
-		Title:       s.Title,
-		Artist:      s.Artist,
-		Album:       s.Album,
-		Suffix:      strings.ToLower(strings.TrimPrefix(strings.TrimSpace(s.Suffix), ".")),
-		Path:        s.Path,
-		ContentType: s.ContentType,
-		Duration:    s.Duration,
-		BitRate:     s.BitRate,
-		SampleRate:  s.SamplingRate,
-		Channels:    s.ChannelCount,
-		Size:        s.Size,
-		IsVideo:     s.IsVideo,
-		UpdatedAt:   s.Created,
+	rawTS := s.UpdatedAt
+	if rawTS == "" {
+		rawTS = s.Created
 	}
-	if t, err := time.Parse(time.RFC3339, s.Created); err == nil {
-		meta.LastModified = t
+	normTS, modTime := normalizeMetaTimestamp(rawTS)
+	meta := &SongMeta{
+		ID:           s.ID,
+		Title:        s.Title,
+		Artist:       s.Artist,
+		Album:        s.Album,
+		Suffix:       strings.ToLower(strings.TrimPrefix(strings.TrimSpace(s.Suffix), ".")),
+		Path:         s.Path,
+		ContentType:  s.ContentType,
+		Duration:     s.Duration,
+		BitRate:      s.BitRate,
+		SampleRate:   s.SamplingRate,
+		Channels:     s.ChannelCount,
+		Size:         s.Size,
+		IsVideo:      s.IsVideo,
+		UpdatedAt:    normTS,
+		LastModified: modTime,
 	}
 	return meta, nil
 }
@@ -409,25 +472,35 @@ func (c *Client) getSongNative(ctx context.Context, id string, auth Auth) (*Song
 	if err := json.Unmarshal(body, &p); err != nil {
 		return nil, err
 	}
+	normTS, modTime := normalizeMetaTimestamp(p.UpdatedAt)
 	meta := &SongMeta{
-		ID:         p.ID,
-		Title:      p.Title,
-		Artist:     p.Artist,
-		Album:      p.Album,
-		Suffix:     strings.ToLower(strings.TrimPrefix(strings.TrimSpace(p.Suffix), ".")),
-		Path:       p.Path,
-		Duration:   p.Duration,
-		BitRate:    p.BitRate,
-		SampleRate: p.SampleRate,
-		Channels:   p.Channels,
-		Size:       p.Size,
-		IsVideo:    strings.EqualFold(p.MediaType, "video"),
-		UpdatedAt:  p.UpdatedAt,
-	}
-	if t, err := time.Parse(time.RFC3339Nano, p.UpdatedAt); err == nil {
-		meta.LastModified = t
+		ID:           p.ID,
+		Title:        p.Title,
+		Artist:       p.Artist,
+		Album:        p.Album,
+		Suffix:       strings.ToLower(strings.TrimPrefix(strings.TrimSpace(p.Suffix), ".")),
+		Path:         p.Path,
+		Duration:     p.Duration,
+		BitRate:      p.BitRate,
+		SampleRate:   p.SampleRate,
+		Channels:     p.Channels,
+		Size:         p.Size,
+		IsVideo:      strings.EqualFold(p.MediaType, "video"),
+		UpdatedAt:    normTS,
+		LastModified: modTime,
 	}
 	return meta, nil
+}
+
+func normalizeMetaTimestamp(raw string) (string, time.Time) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC().Truncate(time.Second).Format(time.RFC3339), t
+	}
+	return s, time.Time{}
 }
 
 func (c *Client) HeadSize(ctx context.Context, rawURL string, auth Auth) (int64, error) {

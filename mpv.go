@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -44,6 +46,7 @@ type Limiter struct {
 	maxPerUser   int
 	activeGlobal int
 	activeByUser map[string]int
+	notify       chan struct{}
 }
 
 func NewLimiter(maxGlobal, maxPerUser int) *Limiter {
@@ -51,6 +54,7 @@ func NewLimiter(maxGlobal, maxPerUser int) *Limiter {
 		maxGlobal:    maxGlobal,
 		maxPerUser:   maxPerUser,
 		activeByUser: make(map[string]int),
+		notify:       make(chan struct{}),
 	}
 }
 
@@ -58,25 +62,17 @@ func (l *Limiter) Enabled() bool {
 	return l.maxGlobal > 0 || l.maxPerUser > 0
 }
 
-func (l *Limiter) Acquire(user string) (func(), error) {
-	if !l.Enabled() {
-		return func() {}, nil
-	}
-	l.mu.Lock()
+func (l *Limiter) tryAcquireLocked(user string) (func(), bool) {
 	if l.maxGlobal > 0 && l.activeGlobal >= l.maxGlobal {
-		l.mu.Unlock()
-		return nil, ErrTooManyTranscodes
+		return nil, false
 	}
 	if user != "" && l.maxPerUser > 0 && l.activeByUser[user] >= l.maxPerUser {
-		l.mu.Unlock()
-		return nil, ErrTooManyTranscodes
+		return nil, false
 	}
 	l.activeGlobal++
 	if user != "" {
 		l.activeByUser[user]++
 	}
-	l.mu.Unlock()
-
 	var once sync.Once
 	return func() {
 		once.Do(func() {
@@ -91,9 +87,52 @@ func (l *Limiter) Acquire(user string) (func(), error) {
 					l.activeByUser[user] = n
 				}
 			}
+			close(l.notify)
+			l.notify = make(chan struct{})
 			l.mu.Unlock()
 		})
-	}, nil
+	}, true
+}
+
+func (l *Limiter) Acquire(user string) (func(), error) {
+	return l.AcquireWait(context.Background(), user, 0)
+}
+
+func (l *Limiter) AcquireWait(ctx context.Context, user string, maxWait time.Duration) (func(), error) {
+	if !l.Enabled() {
+		return func() {}, nil
+	}
+	l.mu.Lock()
+	if release, ok := l.tryAcquireLocked(user); ok {
+		l.mu.Unlock()
+		return release, nil
+	}
+	if maxWait <= 0 {
+		l.mu.Unlock()
+		return nil, ErrTooManyTranscodes
+	}
+	ch := l.notify
+	l.mu.Unlock()
+
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ch:
+			l.mu.Lock()
+			if release, ok := l.tryAcquireLocked(user); ok {
+				l.mu.Unlock()
+				return release, nil
+			}
+			ch = l.notify
+			l.mu.Unlock()
+		case <-timer.C:
+			return nil, ErrTooManyTranscodes
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }
 
 func (l *Limiter) Active() int {
@@ -108,6 +147,7 @@ type Pipeline struct {
 	mpvVersion string
 	mpvOpenJOC bool
 	ffmpegPath string
+	hrtfHash   string
 	aacEncoder string
 	encOnce    sync.Once
 	limiter    *Limiter
@@ -135,7 +175,25 @@ func NewPipeline(cfg *Config) *Pipeline {
 	} else {
 		slog.Warn("ffmpeg binary not found", "configured", cfg.FFmpegPath)
 	}
+	p.hrtfHash = p.computeHRTFHash()
 	return p
+}
+
+func (p *Pipeline) computeHRTFHash() string {
+	hrtfPath := p.cfg.ResolveHRTFPath(p.mpvPath)
+	if hrtfPath == "" {
+		return ""
+	}
+	f, err := os.Open(hrtfPath)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil)[:8])
 }
 
 func (p *Pipeline) probeMPVCapabilities() {
@@ -261,6 +319,14 @@ func (p *Pipeline) FFmpegPath() string {
 
 func (p *Pipeline) Limiter() *Limiter {
 	return p.limiter
+}
+
+func (p *Pipeline) HRTFHash() string {
+	return p.hrtfHash
+}
+
+func (p *Pipeline) ProfileKey(ctx context.Context, bitRate int, sourceCodec string) string {
+	return p.cfg.SpatialProfileKeyWithRuntime(bitRate, p.hrtfHash, p.AACEncoder(ctx), p.mpvVersion, sourceCodec)
 }
 
 func (p *Pipeline) AACEncoder(ctx context.Context) string {
@@ -503,6 +569,7 @@ func (p *Pipeline) TranscodeAudio(ctx context.Context, opts SpatialOptions) (io.
 		"input", sanitizeInputForLog(opts.Input),
 	)
 
+	startedAt := time.Now()
 	pr, pw := io.Pipe()
 
 	fCmd := exec.CommandContext(pipeCtx, p.ffmpegPath, ffArgs...)
@@ -520,6 +587,7 @@ func (p *Pipeline) TranscodeAudio(ctx context.Context, opts SpatialOptions) (io.
 		_ = pr.Close()
 		return nil, fmt.Errorf("starting ffmpeg: %w", err)
 	}
+	ffStartDur := time.Since(startedAt)
 	_ = pcmR.Close()
 
 	var expectedBytes int64
@@ -538,13 +606,30 @@ func (p *Pipeline) TranscodeAudio(ctx context.Context, opts SpatialOptions) (io.
 		if skipPCMBytes > 0 {
 			pcmDst = &skipBytesWriter{w: pcmW, remaining: skipPCMBytes}
 		}
-		mpvErr := p.runMPVSegment(pipeCtx, mpvArgs, pcmDst, expectedBytes)
+		mpvStats, mpvErr := p.runMPVSegment(pipeCtx, mpvArgs, pcmDst, expectedBytes)
 		_ = pcmW.Close()
 		if mpvErr != nil {
 			cancel()
 		}
 		ffErr := <-ffDone
+		totalDur := time.Since(startedAt)
 		cancel()
+
+		slog.Info("spatial pipeline finished",
+			"codec", opts.SourceCodec,
+			"seekMode", opts.SkipHeader,
+			"startSec", mpvStart,
+			"encoder", encoder,
+			"bitRate", bitRate,
+			"ffStartMs", ffStartDur.Milliseconds(),
+			"mpvStartMs", mpvStats.startDur.Milliseconds(),
+			"firstPcmMs", mpvStats.firstPCMDur.Milliseconds(),
+			"mpvMs", mpvStats.totalDur.Milliseconds(),
+			"totalMs", totalDur.Milliseconds(),
+			"pcmBytes", mpvStats.writtenBytes,
+			"eofStalled", mpvStats.eofStalled,
+			"canceled", closed.Load() || ctx.Err() != nil,
+		)
 
 		if closed.Load() {
 			_ = pw.Close()
@@ -582,10 +667,20 @@ func (p *Pipeline) TranscodeAudio(ctx context.Context, opts SpatialOptions) (io.
 	}, nil
 }
 
-func (p *Pipeline) runMPVSegment(ctx context.Context, args []string, dst io.Writer, expectedBytes int64) error {
+type mpvSegmentStats struct {
+	startDur     time.Duration
+	firstPCMDur  time.Duration
+	totalDur     time.Duration
+	writtenBytes int64
+	eofStalled   bool
+}
+
+func (p *Pipeline) runMPVSegment(ctx context.Context, args []string, dst io.Writer, expectedBytes int64) (mpvSegmentStats, error) {
+	var stats mpvSegmentStats
+	mpvStartedAt := time.Now()
 	segR, segW, err := os.Pipe()
 	if err != nil {
-		return fmt.Errorf("creating segment pcm pipe: %w", err)
+		return stats, fmt.Errorf("creating segment pcm pipe: %w", err)
 	}
 	segCtx, segCancel := context.WithCancel(ctx)
 	defer segCancel()
@@ -600,26 +695,43 @@ func (p *Pipeline) runMPVSegment(ctx context.Context, args []string, dst io.Writ
 	if err := mCmd.Start(); err != nil {
 		_ = segR.Close()
 		_ = segW.Close()
-		return fmt.Errorf("starting mpv segment: %w", err)
+		return stats, fmt.Errorf("starting mpv segment: %w", err)
 	}
+	stats.startDur = time.Since(mpvStartedAt)
 	_ = segW.Close()
 
 	type pcmReadItem struct {
 		data []byte
 		err  error
 	}
-	readCh := make(chan pcmReadItem, 4)
+	const pcmBufSize = 32 * 1024
+	const pcmBufCount = 5
+	freeCh := make(chan []byte, pcmBufCount)
+	for range pcmBufCount {
+		freeCh <- make([]byte, pcmBufSize)
+	}
+	readCh := make(chan pcmReadItem, pcmBufCount-1)
 	stopRead := make(chan struct{})
 	go func() {
 		defer close(readCh)
 		for {
-			buf := make([]byte, 32*1024)
+			var buf []byte
+			select {
+			case buf = <-freeCh:
+			case <-stopRead:
+				return
+			}
 			n, rErr := segR.Read(buf)
 			if n > 0 {
 				select {
 				case readCh <- pcmReadItem{data: buf[:n]}:
 				case <-stopRead:
 					return
+				}
+			} else {
+				select {
+				case freeCh <- buf:
+				default:
 				}
 			}
 			if rErr != nil {
@@ -681,12 +793,22 @@ readLoop:
 		}
 
 		if len(item.data) > 0 {
-			gotAny = true
-			if _, wErr := dst.Write(item.data); wErr != nil {
+			if !gotAny {
+				gotAny = true
+				stats.firstPCMDur = time.Since(mpvStartedAt)
+			}
+			_, wErr := dst.Write(item.data)
+			nWritten := len(item.data)
+			buf := item.data[:cap(item.data)]
+			select {
+			case freeCh <- buf:
+			default:
+			}
+			if wErr != nil {
 				writeErr = wErr
 				break readLoop
 			}
-			written += int64(len(item.data))
+			written += int64(nWritten)
 		}
 		if item.err != nil {
 			if item.err != io.EOF {
@@ -702,27 +824,30 @@ readLoop:
 	}
 	_ = segR.Close()
 	waitErr := mCmd.Wait()
+	stats.totalDur = time.Since(mpvStartedAt)
+	stats.writtenBytes = written
+	stats.eofStalled = eofStalled
 
 	if eofStalled {
 		slog.Debug("mpv EOF exit stalled, forcing release", "written", written, "expected", expectedBytes)
 	}
 	if writeErr != nil {
-		return writeErr
+		return stats, writeErr
 	}
 	if readErr != nil {
-		return readErr
+		return stats, readErr
 	}
 	if !eofStalled && waitErr != nil {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return stats, ctx.Err()
 		}
 		errMsg := fmt.Sprintf("mpv spatial decode failed: %v", waitErr)
 		if s := strings.TrimSpace(mpvStderr.String()); s != "" {
 			errMsg += ": " + s
 		}
-		return errors.New(errMsg)
+		return stats, errors.New(errMsg)
 	}
-	return nil
+	return stats, nil
 }
 
 func (p *Pipeline) transcodeAudioTempPCM(ctx context.Context, encoder string, bitRate int, opts SpatialOptions) (io.ReadCloser, error) {

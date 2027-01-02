@@ -37,7 +37,7 @@ func SpatialFMP4Stride(bitRate int) int64 {
 	if bitRate <= 0 {
 		bitRate = 256
 	}
-	s := int64(math.Ceil(float64(bitRate)*128.0*1.30)) + 1024
+	s := int64(math.Ceil(float64(bitRate)*128.0*1.40)) + 2048
 	if s < 8192 {
 		s = 8192
 	}
@@ -319,13 +319,12 @@ func (p *FMP4DurationPatcher) loadNextFragment() error {
 	mdatStart := len(out)
 	out = append(out, nextBox...)
 	if pad >= 8 {
-		freeBox := make([]byte, pad)
-		binary.BigEndian.PutUint32(freeBox[0:4], uint32(pad))
-		copy(freeBox[4:8], "free")
-		out = append(out, freeBox...)
+		out = out[:capLen]
+		binary.BigEndian.PutUint32(out[pairLen:pairLen+4], uint32(pad))
+		copy(out[pairLen+4:pairLen+8], "free")
 	} else if pad > 0 && len(nextBox) >= 8 && int(binary.BigEndian.Uint32(nextBox[0:4])) == len(nextBox) {
 		binary.BigEndian.PutUint32(out[mdatStart:mdatStart+4], uint32(len(nextBox))+uint32(pad))
-		out = append(out, make([]byte, pad)...)
+		out = out[:capLen]
 	}
 	p.buf = out
 	p.pos = 0

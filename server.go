@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -136,30 +137,46 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.rp.ServeHTTP(w, r)
 }
 
+type runtimeStatsPayload struct {
+	NumCPU         int    `json:"numCpu"`
+	Goroutines     int    `json:"goroutines"`
+	HeapAllocBytes uint64 `json:"heapAllocBytes"`
+	SysBytes       uint64 `json:"sysBytes"`
+}
+
 type cacheStatsPayload struct {
-	Files  int   `json:"files"`
-	Bytes  int64 `json:"bytes"`
-	Active int   `json:"active"`
+	Files            int                  `json:"files"`
+	Bytes            int64                `json:"bytes"`
+	Active           int                  `json:"active"`
+	Hits             uint64               `json:"hits"`
+	Misses           uint64               `json:"misses"`
+	HitRate          float64              `json:"hitRate"`
+	AvgTTFBMs        int64                `json:"avgTtfbMs"`
+	LastCancelReason string               `json:"lastCancelReason,omitempty"`
+	Producers        []ActiveProducerInfo `json:"producers,omitempty"`
 }
 
 type healthPayload struct {
-	Status           string            `json:"status"`
-	UptimeSec        int64             `json:"uptimeSec"`
-	UpstreamURL      string            `json:"upstreamUrl"`
-	MPVAvailable     bool              `json:"mpvAvailable"`
-	MPVOpenJOC       bool              `json:"mpvOpenJOC"`
-	MPVVersion       string            `json:"mpvVersion,omitempty"`
-	MPVPath          string            `json:"mpvPath"`
-	FFmpegPath       string            `json:"ffmpegPath"`
-	SpatialOutput    string            `json:"spatialOutput"`
-	SpatialEngine    string            `json:"spatialEngine"`
-	SpatialMode      string            `json:"spatialMode"`
-	SpatialBitRate   int               `json:"spatialBitRate"`
-	ProfileKey       string            `json:"profileKey"`
-	EnableVideo      bool              `json:"enableVideo"`
-	ProbeCacheCount  int               `json:"probeCacheCount"`
-	ActiveTranscodes int               `json:"activeTranscodes"`
-	SpatialCache     cacheStatsPayload `json:"spatialCache"`
+	Status           string              `json:"status"`
+	UptimeSec        int64               `json:"uptimeSec"`
+	UpstreamURL      string              `json:"upstreamUrl"`
+	MPVAvailable     bool                `json:"mpvAvailable"`
+	MPVOpenJOC       bool                `json:"mpvOpenJOC"`
+	MPVVersion       string              `json:"mpvVersion,omitempty"`
+	MPVPath          string              `json:"mpvPath"`
+	FFmpegPath       string              `json:"ffmpegPath"`
+	AACEncoder       string              `json:"aacEncoder,omitempty"`
+	HRTFHash         string              `json:"hrtfHash,omitempty"`
+	SpatialOutput    string              `json:"spatialOutput"`
+	SpatialEngine    string              `json:"spatialEngine"`
+	SpatialMode      string              `json:"spatialMode"`
+	SpatialBitRate   int                 `json:"spatialBitRate"`
+	ProfileKey       string              `json:"profileKey"`
+	EnableVideo      bool                `json:"enableVideo"`
+	ProbeCacheCount  int                 `json:"probeCacheCount"`
+	ActiveTranscodes int                 `json:"activeTranscodes"`
+	Runtime          runtimeStatsPayload `json:"runtime"`
+	SpatialCache     cacheStatsPayload   `json:"spatialCache"`
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -168,7 +185,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sFiles, sBytes, sActive := s.spatialCache.Stats()
+	metrics := s.spatialCache.Metrics()
+	var hitRate float64
+	if totalReqs := metrics.Hits + metrics.Misses; totalReqs > 0 {
+		hitRate = float64(metrics.Hits) / float64(totalReqs)
+	}
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
 
 	payload := healthPayload{
 		Status:           "ok",
@@ -179,18 +202,32 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		MPVVersion:       s.pipeline.MPVVersion(),
 		MPVPath:          s.pipeline.MPVPath(),
 		FFmpegPath:       s.pipeline.FFmpegPath(),
+		AACEncoder:       s.pipeline.AACEncoder(r.Context()),
+		HRTFHash:         s.pipeline.HRTFHash(),
 		SpatialOutput:    s.cfg.SpatialOutput,
 		SpatialEngine:    s.cfg.SpatialEngine,
 		SpatialMode:      s.cfg.SpatialMode,
 		SpatialBitRate:   s.cfg.SpatialBitRate,
-		ProfileKey:       s.cfg.SpatialProfileKey(s.cfg.SpatialBitRate),
+		ProfileKey:       s.pipeline.ProfileKey(r.Context(), s.cfg.SpatialBitRate, ""),
 		EnableVideo:      s.cfg.EnableVideo,
 		ProbeCacheCount:  s.probeCache.Count(),
 		ActiveTranscodes: s.pipeline.Limiter().Active(),
+		Runtime: runtimeStatsPayload{
+			NumCPU:         runtime.NumCPU(),
+			Goroutines:     runtime.NumGoroutine(),
+			HeapAllocBytes: ms.HeapAlloc,
+			SysBytes:       ms.Sys,
+		},
 		SpatialCache: cacheStatsPayload{
-			Files:  sFiles,
-			Bytes:  sBytes,
-			Active: sActive,
+			Files:            metrics.Files,
+			Bytes:            metrics.Bytes,
+			Active:           metrics.Active,
+			Hits:             metrics.Hits,
+			Misses:           metrics.Misses,
+			HitRate:          hitRate,
+			AvgTTFBMs:        metrics.AvgTTFBMs,
+			LastCancelReason: metrics.LastCancelReason,
+			Producers:        metrics.Producers,
 		},
 	}
 

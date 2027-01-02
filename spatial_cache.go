@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -22,9 +23,60 @@ const (
 	spatialCacheMetaHeader   = 41
 	spatialMetaFlushStep     = 8
 	spatialDirectSeekMinSegs = 6
+	spatialAcquireWait       = 1500 * time.Millisecond
 )
 
 var errEntryClosed = errors.New("spatial cache entry invalidated")
+
+type ActiveProducerInfo struct {
+	Key        string `json:"key"`
+	User       string `json:"user"`
+	CurSeg     int    `json:"curSeg"`
+	DoneCount  int    `json:"doneCount"`
+	SegCount   int    `json:"segCount"`
+	Readers    int    `json:"readers"`
+	RunningSec int64  `json:"runningSec"`
+}
+
+type SpatialCacheMetrics struct {
+	Files            int                  `json:"files"`
+	Bytes            int64                `json:"bytes"`
+	Active           int                  `json:"active"`
+	Hits             uint64               `json:"hits"`
+	Misses           uint64               `json:"misses"`
+	AvgTTFBMs        int64                `json:"avgTtfbMs"`
+	LastCancelReason string               `json:"lastCancelReason,omitempty"`
+	Producers        []ActiveProducerInfo `json:"producers,omitempty"`
+}
+
+type prodCancelState struct {
+	cancel context.CancelFunc
+	mu     sync.Mutex
+	reason string
+}
+
+func (s *prodCancelState) Cancel(reason string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.reason == "" {
+		s.reason = reason
+	}
+	s.mu.Unlock()
+	if s.cancel != nil {
+		s.cancel()
+	}
+}
+
+func (s *prodCancelState) Reason() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reason
+}
 
 type SpatialCache struct {
 	pipeline   *Pipeline
@@ -33,8 +85,14 @@ type SpatialCache struct {
 	maxPerUser int
 	idleGrace  time.Duration
 
-	mu      sync.Mutex
-	entries map[string]*Entry
+	mu               sync.Mutex
+	entries          map[string]*Entry
+	lastCancelReason string
+
+	reqHits   atomic.Uint64
+	reqMisses atomic.Uint64
+	ttfbCount atomic.Uint64
+	ttfbSumMs atomic.Uint64
 }
 
 type Entry struct {
@@ -61,7 +119,7 @@ type Entry struct {
 	prodUser    string
 	prodStarted time.Time
 	prodCurSeg  int
-	prodCancel  context.CancelFunc
+	prodCancel  *prodCancelState
 	prodDone    chan struct{}
 	prodErr     error
 	prodErrGen  uint64
@@ -69,9 +127,10 @@ type Entry struct {
 }
 
 type spatialDiskEntry struct {
-	base    string
-	modTime time.Time
-	size    int64
+	base     string
+	modTime  time.Time
+	size     int64
+	complete bool
 }
 
 func NewSpatialCache(cacheDir string, maxBytes int64, maxPerUser int, idleGrace time.Duration, pipeline *Pipeline) *SpatialCache {
@@ -79,7 +138,7 @@ func NewSpatialCache(cacheDir string, maxBytes int64, maxPerUser int, idleGrace 
 	_ = os.MkdirAll(dir, 0o750)
 	cleanupStaleSpatialTemps(dir)
 	if idleGrace <= 0 {
-		idleGrace = 2 * time.Second
+		idleGrace = 15 * time.Second
 	}
 	c := &SpatialCache{
 		pipeline:   pipeline,
@@ -91,6 +150,27 @@ func NewSpatialCache(cacheDir string, maxBytes int64, maxPerUser int, idleGrace 
 	}
 	go c.evictIfNeeded("")
 	return c
+}
+
+func (c *SpatialCache) setLastCancelReason(reason string) {
+	if reason == "" {
+		return
+	}
+	c.mu.Lock()
+	c.lastCancelReason = reason
+	c.mu.Unlock()
+}
+
+func (c *SpatialCache) RecordRequest(hit bool, ttfb time.Duration) {
+	if hit {
+		c.reqHits.Add(1)
+	} else {
+		c.reqMisses.Add(1)
+	}
+	if ttfb >= 0 {
+		c.ttfbCount.Add(1)
+		c.ttfbSumMs.Add(uint64(ttfb.Milliseconds()))
+	}
 }
 
 func cleanupStaleSpatialTemps(dir string) {
@@ -148,7 +228,8 @@ func (c *SpatialCache) GetOrCreate(key string, layout FMP4Layout) (*Entry, error
 		existing.mu.Unlock()
 		delete(c.entries, key)
 		if oldCancel != nil {
-			oldCancel()
+			c.lastCancelReason = "entry_invalidated"
+			oldCancel.Cancel("entry_invalidated")
 		}
 	}
 
@@ -202,7 +283,11 @@ func (c *SpatialCache) CancelOthers(user, currentKey string) {
 		entry   *Entry
 		started time.Time
 	}
-	var toCancel []context.CancelFunc
+	type cancelItem struct {
+		state  *prodCancelState
+		reason string
+	}
+	var toCancel []cancelItem
 	var activeOthers []activeEntry
 
 	c.mu.Lock()
@@ -220,7 +305,7 @@ func (c *SpatialCache) CancelOthers(user, currentKey string) {
 				e.idleTimer.Stop()
 				e.idleTimer = nil
 			}
-			toCancel = append(toCancel, e.prodCancel)
+			toCancel = append(toCancel, cancelItem{state: e.prodCancel, reason: "idle_other_song"})
 		} else if e.prodUser == user {
 			activeOthers = append(activeOthers, activeEntry{entry: e, started: e.prodStarted})
 		}
@@ -242,15 +327,18 @@ func (c *SpatialCache) CancelOthers(user, currentKey string) {
 				old.idleTimer = nil
 			}
 			if old.prodActive && old.prodCancel != nil {
-				toCancel = append(toCancel, old.prodCancel)
+				toCancel = append(toCancel, cancelItem{state: old.prodCancel, reason: "user_limit"})
 			}
 			old.mu.Unlock()
 		}
 	}
+	if len(toCancel) > 0 {
+		c.lastCancelReason = toCancel[len(toCancel)-1].reason
+	}
 	c.mu.Unlock()
 
-	for _, cancel := range toCancel {
-		cancel()
+	for _, item := range toCancel {
+		item.state.Cancel(item.reason)
 	}
 }
 
@@ -297,15 +385,19 @@ func (c *SpatialCache) evictIfNeeded(keepKey string) {
 			continue
 		}
 		candidates = append(candidates, spatialDiskEntry{
-			base:    base,
-			modTime: info.ModTime(),
-			size:    sz,
+			base:     base,
+			modTime:  info.ModTime(),
+			size:     sz,
+			complete: isMetaFileComplete(filepath.Join(c.dir, base+".meta")),
 		})
 	}
 	if totalSize <= c.maxBytes {
 		return
 	}
 	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].complete != candidates[j].complete {
+			return !candidates[i].complete
+		}
 		return candidates[i].modTime.Before(candidates[j].modTime)
 	})
 	for _, cand := range candidates {
@@ -342,38 +434,90 @@ func (c *SpatialCache) evictIfNeeded(keepKey string) {
 	}
 }
 
+func isMetaFileComplete(metaPath string) bool {
+	data, err := os.ReadFile(metaPath)
+	if err != nil || len(data) < spatialCacheMetaHeader {
+		return false
+	}
+	if string(data[0:4]) != spatialCacheMetaMagic || binary.BigEndian.Uint32(data[4:8]) != spatialCacheMetaVer {
+		return false
+	}
+	if data[40] != 1 {
+		return false
+	}
+	segCount := int(binary.BigEndian.Uint64(data[24:32]))
+	if segCount <= 0 || len(data) != spatialCacheMetaHeader+(segCount+7)/8 {
+		return false
+	}
+	bitmap := data[41:]
+	for i := range segCount {
+		if (bitmap[i>>3] & (1 << uint(i&7))) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *SpatialCache) Stats() (int, int64, int) {
+	m := c.Metrics()
+	return m.Files, m.Bytes, m.Active
+}
+
+func (c *SpatialCache) Metrics() SpatialCacheMetrics {
+	now := time.Now()
+	var producers []ActiveProducerInfo
 	c.mu.Lock()
-	var active int
+	lastCancel := c.lastCancelReason
 	for _, e := range c.entries {
 		e.mu.Lock()
 		if e.prodActive {
-			active++
+			producers = append(producers, ActiveProducerInfo{
+				Key:        e.base,
+				User:       e.prodUser,
+				CurSeg:     e.prodCurSeg,
+				DoneCount:  e.doneCount,
+				SegCount:   e.layout.SegCount,
+				Readers:    e.readers,
+				RunningSec: int64(now.Sub(e.prodStarted).Seconds()),
+			})
 		}
 		e.mu.Unlock()
 	}
 	c.mu.Unlock()
 
-	dirEntries, err := os.ReadDir(c.dir)
-	if err != nil {
-		return 0, 0, active
-	}
 	var count int
 	var totalBytes int64
-	for _, de := range dirEntries {
-		if de.IsDir() || !strings.HasSuffix(de.Name(), ".m4a") {
-			continue
-		}
-		if info, err := de.Info(); err == nil {
-			count++
-			totalBytes += info.Size()
+	if dirEntries, err := os.ReadDir(c.dir); err == nil {
+		for _, de := range dirEntries {
+			if de.IsDir() || !strings.HasSuffix(de.Name(), ".m4a") {
+				continue
+			}
+			if info, err := de.Info(); err == nil {
+				count++
+				totalBytes += info.Size()
+			}
 		}
 	}
-	return count, totalBytes, active
+
+	var avgTTFB int64
+	if cnt := c.ttfbCount.Load(); cnt > 0 {
+		avgTTFB = int64(c.ttfbSumMs.Load() / cnt)
+	}
+
+	return SpatialCacheMetrics{
+		Files:            count,
+		Bytes:            totalBytes,
+		Active:           len(producers),
+		Hits:             c.reqHits.Load(),
+		Misses:           c.reqMisses.Load(),
+		AvgTTFBMs:        avgTTFB,
+		LastCancelReason: lastCancel,
+		Producers:        producers,
+	}
 }
 
 func (c *SpatialCache) Close() {
-	var cancels []context.CancelFunc
+	var cancels []*prodCancelState
 	var dones []chan struct{}
 
 	c.mu.Lock()
@@ -398,10 +542,13 @@ func (c *SpatialCache) Close() {
 		e.mu.Unlock()
 		delete(c.entries, k)
 	}
+	if len(cancels) > 0 {
+		c.lastCancelReason = "shutdown"
+	}
 	c.mu.Unlock()
 
-	for _, cancel := range cancels {
-		cancel()
+	for _, st := range cancels {
+		st.Cancel("shutdown")
 	}
 
 	if len(dones) > 0 {
@@ -638,15 +785,16 @@ func (e *Entry) ReleaseReader() {
 }
 
 func (e *Entry) cancelProducerIfIdle(gen uint64) {
-	var cancel context.CancelFunc
+	var st *prodCancelState
 	e.mu.Lock()
 	if e.readers == 0 && e.prodActive && e.prodGen == gen {
-		cancel = e.prodCancel
+		st = e.prodCancel
 		e.idleTimer = nil
 	}
 	e.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	if st != nil {
+		e.cache.setLastCancelReason("idle_timeout")
+		st.Cancel("idle_timeout")
 	}
 }
 
@@ -664,19 +812,21 @@ func (e *Entry) startProducerLocked(user string, opts SpatialOptions, startSeg i
 	e.prodGen++
 	gen := e.prodGen
 	prodCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	cancelState := &prodCancelState{cancel: cancel}
 	doneCh := make(chan struct{})
 
 	e.prodActive = true
 	e.prodUser = user
 	e.prodStarted = time.Now()
 	e.prodCurSeg = startSeg
-	e.prodCancel = cancel
+	e.prodCancel = cancelState
 	e.prodDone = doneCh
 	e.prodErr = nil
 	f := e.file
 
 	if oldCancel != nil {
-		oldCancel()
+		e.cache.setLastCancelReason("seek_restart")
+		oldCancel.Cancel("seek_restart")
 	}
 
 	slog.Debug("starting spatial segment producer",
@@ -686,7 +836,7 @@ func (e *Entry) startProducerLocked(user string, opts SpatialOptions, startSeg i
 		"doneCount", e.doneCount,
 		"segCount", e.layout.SegCount,
 	)
-	go e.runProducer(prodCtx, cancel, gen, user, opts, startSeg, f, prevDone, doneCh)
+	go e.runProducer(prodCtx, cancelState, gen, user, opts, startSeg, f, prevDone, doneCh)
 	return nil
 }
 
@@ -718,12 +868,30 @@ func (e *Entry) fillRemainingFree(f *os.File, fromSeg int) {
 	}
 }
 
-func (e *Entry) runProducer(ctx context.Context, cancel context.CancelFunc, gen uint64, user string, opts SpatialOptions, startSeg int, f *os.File, prevDone <-chan struct{}, doneCh chan struct{}) {
+func (e *Entry) runProducer(ctx context.Context, cancelState *prodCancelState, gen uint64, user string, opts SpatialOptions, startSeg int, f *os.File, prevDone <-chan struct{}, doneCh chan struct{}) {
 	defer close(doneCh)
-	defer cancel()
+	defer cancelState.Cancel("done")
 
-	var runErr error
+	startedAt := time.Now()
+	var (
+		prevWaitDur    time.Duration
+		acquireDur     time.Duration
+		firstOutputDur time.Duration
+		producedSegs   int
+		stopReason     = "completed"
+		runErr         error
+	)
+
 	defer func() {
+		e.mu.Lock()
+		shouldSync := e.prodGen == gen && !e.closed && e.isCompleteLocked() && f != nil
+		e.mu.Unlock()
+		if shouldSync {
+			_ = f.Sync()
+		}
+
+		var doneCount int
+		var complete bool
 		e.mu.Lock()
 		if e.prodGen == gen {
 			e.prodActive = false
@@ -735,25 +903,55 @@ func (e *Entry) runProducer(ctx context.Context, cancel context.CancelFunc, gen 
 			}
 			if !e.closed {
 				_ = e.saveMetaLocked()
-				if e.isCompleteLocked() {
-					slog.Debug("spatial segment cache completed", "key", e.base, "segCount", e.layout.SegCount, "total", e.layout.Total)
-				}
 			}
+			doneCount = e.doneCount
+			complete = e.isCompleteLocked()
 			e.maybeCloseFileLocked()
 			e.cond.Broadcast()
 		} else {
 			if !e.closed {
 				_ = e.saveMetaLocked()
 			}
+			doneCount = e.doneCount
+			complete = e.isCompleteLocked()
 			e.maybeCloseFileLocked()
 		}
 		e.mu.Unlock()
+
+		reason := cancelState.Reason()
+		if reason == "" || reason == "done" {
+			if runErr != nil {
+				reason = "error"
+			} else if ctx.Err() != nil {
+				reason = "timeout"
+			} else {
+				reason = stopReason
+			}
+		}
+		slog.Info("spatial segment producer finished",
+			"key", e.base,
+			"user", user,
+			"startSeg", startSeg,
+			"producedSegs", producedSegs,
+			"doneCount", doneCount,
+			"segCount", e.layout.SegCount,
+			"complete", complete,
+			"reason", reason,
+			"prevWaitMs", prevWaitDur.Milliseconds(),
+			"acquireMs", acquireDur.Milliseconds(),
+			"firstOutMs", firstOutputDur.Milliseconds(),
+			"totalMs", time.Since(startedAt).Milliseconds(),
+			"err", runErr,
+		)
 	}()
 
 	if prevDone != nil {
+		prevStart := time.Now()
 		select {
 		case <-prevDone:
+			prevWaitDur = time.Since(prevStart)
 		case <-ctx.Done():
+			prevWaitDur = time.Since(prevStart)
 			return
 		}
 	}
@@ -776,13 +974,16 @@ func (e *Entry) runProducer(ctx context.Context, cancel context.CancelFunc, gen 
 		}
 		e.prodCurSeg = startSeg
 		if startSeg >= e.layout.SegCount {
+			stopReason = "already_cached"
 			e.mu.Unlock()
 			return
 		}
 	}
 	e.mu.Unlock()
 
-	release, err := e.cache.pipeline.Limiter().Acquire(user)
+	acqStart := time.Now()
+	release, err := e.cache.pipeline.Limiter().AcquireWait(ctx, user, spatialAcquireWait)
+	acquireDur = time.Since(acqStart)
 	if err != nil {
 		runErr = err
 		return
@@ -814,6 +1015,9 @@ func (e *Entry) runProducer(ctx context.Context, cancel context.CancelFunc, gen 
 			runErr = err
 			return
 		}
+		if firstOutputDur == 0 {
+			firstOutputDur = time.Since(startedAt)
+		}
 		if _, err := f.WriteAt(hdr, 0); err != nil {
 			runErr = err
 			return
@@ -833,7 +1037,6 @@ func (e *Entry) runProducer(ctx context.Context, cancel context.CancelFunc, gen 
 
 	segBuf := make([]byte, e.layout.Stride)
 	sinceFlush := 0
-	producedSegs := 0
 	for curSeg < e.layout.SegCount {
 		if ctx.Err() != nil {
 			return
@@ -844,14 +1047,8 @@ func (e *Entry) runProducer(ctx context.Context, cancel context.CancelFunc, gen 
 			return
 		}
 		if e.hasSegLocked(curSeg) {
-			doneCount := e.doneCount
+			stopReason = "hit_cached_seg"
 			e.mu.Unlock()
-			slog.Debug("stopping spatial segment producer at cached segment",
-				"key", e.base,
-				"stopSeg", curSeg,
-				"doneCount", doneCount,
-				"segCount", e.layout.SegCount,
-			)
 			return
 		}
 		e.prodCurSeg = curSeg
@@ -868,12 +1065,16 @@ func (e *Entry) runProducer(ctx context.Context, cancel context.CancelFunc, gen 
 					return
 				}
 				if n > 0 {
+					if firstOutputDur == 0 {
+						firstOutputDur = time.Since(startedAt)
+					}
 					PadSegmentFree(segBuf, n)
 					off := e.layout.HeaderSize + int64(curSeg)*e.layout.Stride
 					if _, wErr := f.WriteAt(segBuf, off); wErr != nil {
 						runErr = wErr
 						return
 					}
+					producedSegs++
 					e.mu.Lock()
 					e.markSegLocked(curSeg)
 					curSeg++
@@ -888,6 +1089,9 @@ func (e *Entry) runProducer(ctx context.Context, cancel context.CancelFunc, gen 
 			return
 		}
 
+		if firstOutputDur == 0 {
+			firstOutputDur = time.Since(startedAt)
+		}
 		off := e.layout.HeaderSize + int64(curSeg)*e.layout.Stride
 		if _, wErr := f.WriteAt(segBuf, off); wErr != nil {
 			runErr = wErr
@@ -955,7 +1159,7 @@ func (e *Entry) ReadAt(ctx context.Context, reqSeq uint64, user string, opts Spa
 				return f.ReadAt(dst[:toRead], pos)
 			}
 
-			waitExisting := e.prodActive && (e.prodCurSeg < 0 || reqSeq < e.latestReqSeq)
+			waitExisting := e.prodActive && (e.prodCurSeg < 0 || (reqSeq < e.latestReqSeq && e.readers > 1))
 			if !waitExisting {
 				if e.prodErr != nil && e.prodErrGen != lastErrGen {
 					err := e.prodErr
@@ -1005,7 +1209,7 @@ func (e *Entry) ReadAt(ctx context.Context, reqSeq uint64, user string, opts Spa
 				waitExisting = true
 			} else if e.prodCurSeg >= 0 && segIdx >= e.prodCurSeg && segIdx-e.prodCurSeg <= spatialDirectSeekMinSegs {
 				waitExisting = true
-			} else if reqSeq < e.latestReqSeq {
+			} else if reqSeq < e.latestReqSeq && e.readers > 1 {
 				waitExisting = true
 			}
 		}

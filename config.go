@@ -17,7 +17,7 @@ import (
 //go:embed config.yaml
 var defaultConfigYAML []byte
 
-const defaultSpatialMPVArgs = "--ad-joc-output=binaural,--ad-joc-engine=openjoc,--ad-joc-layout=5.1,--ad-joc-head-track=fixed,--ad-joc-gain-db=6,--ad-joc-rotate-dps=-30,--ad-ac4-output=binaural,--ad-ac4-engine=openjoc,--ad-ac4-head-track=fixed,--ad-ac4-gain-db=6,--ad-ac4-rotate-dps=-30"
+const defaultSpatialMPVArgs = "--ad-joc-output=binaural,--ad-joc-engine=openjoc,--ad-joc-head-track=fixed,--ad-joc-gain-db=6,--ad-joc-rotate-dps=-30,--ad-ac4-output=binaural,--ad-ac4-engine=openjoc,--ad-ac4-head-track=fixed,--ad-ac4-gain-db=6,--ad-ac4-rotate-dps=-30"
 
 type Config struct {
 	ConfigPath                 string
@@ -65,7 +65,7 @@ func Load() (*Config, error) {
 		SpatialBitRate:             256,
 		MaxConcurrent:              4,
 		MaxConcurrentPerUser:       2,
-		IdleCancelGrace:            2 * time.Second,
+		IdleCancelGrace:            15 * time.Second,
 		EnableVideo:                true,
 		LogLevel:                   "info",
 	}
@@ -249,7 +249,7 @@ func Load() (*Config, error) {
 		cfg.MaxConcurrentPerUser = 0
 	}
 	if cfg.IdleCancelGrace <= 0 {
-		cfg.IdleCancelGrace = 2 * time.Second
+		cfg.IdleCancelGrace = 15 * time.Second
 	}
 
 	cfg.CacheMaxBytes = ParseSizeBytes(cfg.CacheMaxSize, 2<<30)
@@ -287,18 +287,50 @@ func (c *Config) ParseMPVArgs() []string {
 }
 
 func (c *Config) SpatialProfileKey(bitRate int) string {
+	return c.SpatialProfileKeyWithRuntime(bitRate, "", "", "", "")
+}
+
+func (c *Config) SpatialProfileKeyWithRuntime(bitRate int, hrtfHash, encoder, mpvVer, sourceCodec string) string {
 	if bitRate <= 0 {
 		bitRate = c.SpatialBitRate
 	}
-	hrtfName := "builtin"
+	hrtfPart := "builtin"
 	if strings.TrimSpace(c.SpatialHRTF) != "" {
-		hrtfName = filepath.Base(strings.TrimSpace(c.SpatialHRTF))
+		hrtfPart = filepath.Base(strings.TrimSpace(c.SpatialHRTF))
+		if hrtfHash != "" {
+			hrtfPart += "." + hrtfHash
+		}
 	}
 	key := fmt.Sprintf("fmp4m4a.%d.%s.%s.%s.%d.%s",
-		bitRate, c.SpatialOutput, c.SpatialEngine, c.SpatialMode, c.SpatialDialogueEnhancement, hrtfName)
+		bitRate, c.SpatialOutput, c.SpatialEngine, c.SpatialMode, c.SpatialDialogueEnhancement, hrtfPart)
+	h := sha256.New()
+	hasExtra := false
 	if args := c.ParseMPVArgs(); len(args) > 0 {
-		sum := sha256.Sum256([]byte(strings.Join(args, "\x00")))
-		key += fmt.Sprintf(".args.%x", sum[:6])
+		hasExtra = true
+		h.Write([]byte("args:"))
+		h.Write([]byte(strings.Join(args, "\x00")))
+		h.Write([]byte{0})
+	}
+	if encoder != "" {
+		hasExtra = true
+		h.Write([]byte("enc:"))
+		h.Write([]byte(encoder))
+		h.Write([]byte{0})
+	}
+	if mpvVer != "" {
+		hasExtra = true
+		h.Write([]byte("mpv:"))
+		h.Write([]byte(mpvVer))
+		h.Write([]byte{0})
+	}
+	if sourceCodec != "" {
+		hasExtra = true
+		h.Write([]byte("src:"))
+		h.Write([]byte(strings.ToLower(strings.TrimSpace(sourceCodec))))
+		h.Write([]byte{0})
+	}
+	if hasExtra {
+		key += fmt.Sprintf(".fp.%x", h.Sum(nil)[:8])
 	}
 	return key
 }
