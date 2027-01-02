@@ -209,7 +209,7 @@ docker restart navidrome-spatial-proxy
 检查健康检查接口（确认 `"mpvAvailable": true`、`"mpvOpenJOC": true` 且 `"upstreamUrl"` 为你配置的地址），客户端统一连接 **`http://<你的IP>:4534`**：
 
 ```bash
-curl [http://127.0.0.1:4534/spatial/health](http://127.0.0.1:4534/spatial/health)
+curl http://127.0.0.1:4534/spatial/health
 docker logs --tail 30 navidrome-spatial-proxy
 ```
 
